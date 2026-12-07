@@ -837,36 +837,63 @@ const initializeTables = async () => {
     // porque el ON CONFLICT(userId, key) del modelo no captura conflictos sobre
     // `key` a secas. La única forma de quitarla en SQLite es recrear la tabla.
     try {
-      const settingsSqlRow = await db.get(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='settings'",
-      );
-      const tableSql = settingsSqlRow?.sql || "";
       const settingsCols = await db.all("PRAGMA table_info(settings)");
 
-      // Detectar cualquier esquema legacy:
-      //   1. `key TEXT PRIMARY KEY` (esquema muy antiguo, sin id, key es PK)
-      //   2. `, UNIQUE(key)` o `, UNIQUE(`key`)` (versión single-user con UNIQUE)
-      //   3. Falta la columna `id` que el modelo actual espera
-      const hasLegacyPrimaryKey = /key\s+TEXT\s+PRIMARY\s+KEY/i.test(tableSql);
-      const hasLegacyUniqueKey = /,\s*UNIQUE\s*\(\s*[`"]?key[`"]?\s*\)/i.test(
-        tableSql,
-      );
+      // Detectar cualquier esquema legacy de `settings`.
+      //
+      // La señal fiable es `PRAGMA index_list`: una constraint UNIQUE sobre
+      // `key` a secas (sea a nivel de columna `key TEXT UNIQUE NOT NULL`, a
+      // nivel de tabla `UNIQUE(key)`, o `key TEXT PRIMARY KEY`) crea siempre un
+      // índice AUTOMÁTICO `sqlite_autoindex_*` que cubre UNA sola columna:
+      // `key`. El esquema correcto `UNIQUE(userId, key)` genera un autoindex
+      // sobre DOS columnas, así que no se confunde con el legacy.
+      //
+      // Esto importa porque el regex anterior solo buscaba la forma de TABLA
+      // (`, UNIQUE(key)`). El DDL original de la tabla (`ebe6f74`) declaraba
+      // el UNIQUE a nivel de COLUMNA:
+      //   key TEXT UNIQUE NOT NULL
+      // así que nunca se detectaba, la tabla NO se recreaba y la constraint
+      // sobre `key` sobrevivía en la BD de Turso.
+      //
+      // Con esa constraint, el `ON CONFLICT(userId, key)` del modelo no captura
+      // el conflicto (apunta al índice `(userId, key)`, no a `key`), así que
+      // cualquier INSERT de un usuario nuevo con una key ya usada por otro
+      // usuario moría con `UNIQUE constraint failed: settings.key`.
+      const indexList = await db.all("PRAGMA index_list(settings)");
+      let legacyKeyConstraint = null;
+      for (const indexRow of indexList) {
+        if (!indexRow.unique) continue;
+        const indexInfo = await db.all(
+          `PRAGMA index_info(${JSON.stringify(indexRow.name)})`,
+        );
+        const indexColumns = indexInfo
+          .map((column) => column.name)
+          .filter(Boolean);
+        if (indexColumns.length === 1 && indexColumns[0] === "key") {
+          legacyKeyConstraint = indexRow;
+          break;
+        }
+      }
+
       const hasIdColumn = settingsCols.some((c) => c.name === "id");
-      const isLegacySchema =
-        hasLegacyPrimaryKey || hasLegacyUniqueKey || !hasIdColumn;
+      const isLegacySchema = Boolean(legacyKeyConstraint) || !hasIdColumn;
 
       if (isLegacySchema) {
         console.log(
           "⚠️  Legacy settings schema detected — recreating table...",
         );
-        if (hasLegacyPrimaryKey)
-          console.log("    reason: key TEXT PRIMARY KEY");
-        if (hasLegacyUniqueKey)
-          console.log("    reason: UNIQUE(key) table constraint");
+        if (legacyKeyConstraint) {
+          const origin =
+            legacyKeyConstraint.origin === "pk"
+              ? "key TEXT PRIMARY KEY"
+              : "UNIQUE(key) constraint";
+          console.log(`    reason: ${origin} (index ${legacyKeyConstraint.name})`);
+        }
         if (!hasIdColumn) console.log("    reason: missing `id` column");
 
         const hasCreatedAt = settingsCols.some((c) => c.name === "createdAt");
 
+        await db.run(`DROP TABLE IF EXISTS settings_new`);
         await db.run(`
           CREATE TABLE settings_new (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -878,12 +905,32 @@ const initializeTables = async () => {
             FOREIGN KEY (userId) REFERENCES users(id) ON DELETE CASCADE
           )
         `);
-        // Copiamos solo las columnas que existen en ambos esquemas.
-        // El nuevo esquema no tiene `createdAt`; el legacy sí.
-        await db.run(`
-          INSERT INTO settings_new (userId, key, value, updatedAt)
-          SELECT userId, key, value, updatedAt FROM settings
-        `);
+        // Copiamos solo las columnas que existen en ambos esquemas: una tabla
+        // muy antigua puede no tener `updatedAt` (usa el DEFAULT) e incluso
+        // `userId` (si el bloque de migración anterior falló).
+        const columnsToCopy = ["userId", "key", "value", "updatedAt"].filter(
+          (column) => settingsCols.some((c) => c.name === column),
+        );
+        if (columnsToCopy.length > 0) {
+          await db.run(`
+            INSERT INTO settings_new (${columnsToCopy.join(", ")})
+            SELECT ${columnsToCopy.join(", ")} FROM settings
+          `);
+        }
+        // Filas heredadas sin `userId` (si el bloque de migración anterior no
+        // pudo asignarlas) quedarían huérfanas e invisibles para todos los
+        // usuarios. Las colgamos del admin para no perder esos ajustes.
+        if (columnsToCopy.includes("userId")) {
+          const adminUser = await db.get(
+            "SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1",
+          );
+          if (adminUser) {
+            await db.run(
+              "UPDATE settings_new SET userId = ? WHERE userId IS NULL",
+              [adminUser.id],
+            );
+          }
+        }
         await db.run(`DROP TABLE settings`);
         await db.run(`ALTER TABLE settings_new RENAME TO settings`);
         await db.run(
