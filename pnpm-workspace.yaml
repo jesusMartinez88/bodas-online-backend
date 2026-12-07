@@ -14,5 +14,7 @@ allowBuilds:
 overrides:
   body-parser@>=2.0.0 <2.4.0: ^2.4.0
   chokidar: ^4.0.3  multer@>=2.0.0 <^2.5.0
-  minimatch@<11.0.1: ^11.0.1
+  dompurify@<3.5.0: ^3.5.0
+  minimatch: ^11.0.8
   multer@>=2.0.0 <2.5.0: ^2.5.0
+  ws@>=8.0.0 <8.23.0: ^8.23.0
